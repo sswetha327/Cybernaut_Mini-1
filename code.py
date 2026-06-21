@@ -1,12 +1,13 @@
+import os
+import shutil
+import tempfile
 import time
 import pandas as pd
 from tabulate import tabulate
 from selenium import webdriver
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from webdriver_manager.chrome import ChromeDriverManager
 from selenium.webdriver.chrome.options import Options
 from colorama import init, Fore, Style
 from datetime import datetime
@@ -21,11 +22,25 @@ class CryptoTracker:
         self.history_file = "crypto_history.csv"
         self.price_log_file = "crypto_price_log.csv"
         
+    def find_chrome_binary(self):
+        """Locate a Chrome/Chromium binary, honoring the CHROME_BIN env var."""
+        candidates = [
+            os.environ.get("CHROME_BIN"),
+            shutil.which("google-chrome"),
+            shutil.which("google-chrome-stable"),
+            shutil.which("chromium"),
+            shutil.which("chromium-browser"),
+        ]
+        for path in candidates:
+            if path and os.path.exists(path):
+                return path
+        return None
+
     def setup_driver(self, headless):
         """Set up Chrome WebDriver with options."""
         chrome_options = Options()
         if headless:
-            chrome_options.add_argument("--headless")
+            chrome_options.add_argument("--headless=new")
         chrome_options.add_argument("--disable-gpu")
         chrome_options.add_argument("--no-sandbox")
         chrome_options.add_argument("--window-size=1920,1080")
@@ -34,12 +49,16 @@ class CryptoTracker:
         chrome_options.add_argument("--disable-infobars")
         chrome_options.add_argument("--disable-extensions")
         chrome_options.add_argument("--disable-dev-shm-usage")
-        chrome_options.add_argument("--remote-debugging-port=9222")
+        chrome_options.add_argument(f"--user-data-dir={tempfile.mkdtemp(prefix='cmc_chrome_')}")
         chrome_options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
-        
+
+        binary = self.find_chrome_binary()
+        if binary:
+            chrome_options.binary_location = binary
+
         try:
-            service = Service(ChromeDriverManager().install())
-            return webdriver.Chrome(service=service, options=chrome_options)
+            # Selenium Manager auto-resolves a matching chromedriver.
+            return webdriver.Chrome(options=chrome_options)
         except Exception as e:
             print(f"{Fore.RED}Failed to initialize WebDriver: {e}{Style.RESET_ALL}")
             raise
@@ -63,6 +82,23 @@ class CryptoTracker:
             except:
                 continue
         return "N/A"
+
+    def load_table_rows(self, limit):
+        """Scroll the page so the lazily-loaded table rows render."""
+        last_count = 0
+        for _ in range(15):
+            rows = self.driver.find_elements(By.CSS_SELECTOR, "table.cmc-table tbody tr")
+            if len(rows) >= limit and len(rows) == last_count:
+                break
+            last_count = len(rows)
+            target = rows[min(len(rows), limit) - 1] if rows else None
+            if target is not None:
+                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", target)
+            else:
+                self.driver.execute_script("window.scrollBy(0, window.innerHeight);")
+            time.sleep(1)
+        self.driver.execute_script("window.scrollTo(0, 0);")
+        time.sleep(1)
 
     def get_crypto_data(self, limit=10):
         """Scrape cryptocurrency data from CoinMarketCap."""
@@ -108,6 +144,9 @@ class CryptoTracker:
                 if not table:
                     raise Exception("Could not find cryptocurrency table on the page")
                 
+                # The table lazy-loads rows on scroll, so scroll down to render them.
+                self.load_table_rows(limit)
+                
                 # Get all rows with a more flexible approach
                 rows = table.find_elements(By.CSS_SELECTOR, "tbody tr")
                 if not rows:
@@ -119,19 +158,18 @@ class CryptoTracker:
                 
                 for row in rows[:limit]:
                     try:
+                        # Bring the row into view so its lazily-rendered cells populate.
+                        self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", row)
                         # Get all cells in the row
                         cols = row.find_elements(By.TAG_NAME, "td")
-                        if len(cols) < 5:  # Minimum columns needed
+                        if len(cols) < 8:  # Minimum columns needed
                             continue
                         
-                        # Extract data with more robust selectors
-                        name = self.safe_find_text(cols[2], "p, a, span, div, p[class*='name'], a[class*='nameSymbol']")
-                        price = self.safe_find_text(cols[3], "span, a, div, div[class*='price'], a[class*='priceValue']")
-                        change = self.safe_find_text(cols[4], "span, div, span[class*='change'], div[class*='priceChange']")
-                        
-                        # Market cap might be in different columns depending on the view
-                        market_cap_col = cols[7] if len(cols) > 7 else cols[-1]
-                        market_cap = self.safe_find_text(market_cap_col, "span, p, div, p[class*='market'], span[class*='marketCap']")
+                        # cols: [_, rank, name, price, 1h%, 24h%, 7d%, market cap, volume, supply]
+                        name = cols[2].text.split("\n")[0].strip()
+                        price = cols[3].text.strip()
+                        change = cols[5].text.strip()
+                        market_cap = cols[7].text.strip()
                         
                         # Only add if we have valid name and price
                         if name and name != "N/A" and price and price != "N/A":
@@ -180,8 +218,9 @@ class CryptoTracker:
                 df = self.get_top_cryptos(100)  # Get more coins for filtering
             if df.empty:
                 return df
-                
-            # Clean and convert price to float
+
+            # Work on a copy so the caller's dataframe isn't mutated.
+            df = df.copy()
             df['Price_Num'] = df['Price'].str.replace(r'[^\d.]', '', regex=True).astype(float)
             filtered = df[df['Price_Num'] >= min_price].drop('Price_Num', axis=1)
             return filtered
@@ -196,8 +235,9 @@ class CryptoTracker:
                 df = self.get_top_cryptos(100)  # Get more coins for better results
             if df.empty:
                 return df
-                
-            # Clean and convert percentage to float
+
+            # Work on a copy so the caller's dataframe isn't mutated.
+            df = df.copy()
             df['Change_Num'] = df['24h Change'].str.replace(r'[^\d.-]', '', regex=True).astype(float)
             gainers = df.nlargest(n, 'Change_Num').drop('Change_Num', axis=1)
             return gainers
@@ -211,6 +251,7 @@ class CryptoTracker:
             filename = self.history_file
         try:
             if not df.empty:
+                df = df.copy()
                 df['Timestamp'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 df.to_csv(
                     filename,
